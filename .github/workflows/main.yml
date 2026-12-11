@@ -1,0 +1,102 @@
+name: Build Vectora BuildForge Studio v1.0 Setup.exe
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Locate & Extract BuildForge Package
+        id: locate
+        shell: pwsh
+        run: |
+          $issDirect = Get-ChildItem -Path . -Recurse -Filter "installer.iss" | Select-Object -First 1
+          if ($issDirect) {
+            $pkgRoot = Split-Path -Parent $issDirect.FullName
+          } else {
+            $zip = Get-ChildItem -Path . -Recurse -Filter "*BuildForge*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $zip) {
+              $zip = Get-ChildItem -Path . -Recurse -Filter "*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            }
+            if (-not $zip) {
+              Write-Error "No BuildForge ZIP package found in repository!"
+              exit 1
+            }
+            $extractDir = Join-Path $env:RUNNER_TEMP "bf_studio_src"
+            Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $extractDir | Out-Null
+            Expand-Archive -Path $zip.FullName -DestinationPath $extractDir -Force
+            $issFile = Get-ChildItem -Path $extractDir -Recurse -Filter "installer.iss" | Select-Object -First 1
+            if (-not $issFile) {
+              Write-Error "installer.iss not found inside ZIP!"
+              exit 1
+            }
+            $pkgRoot = Split-Path -Parent $issFile.FullName
+          }
+          $srcDir = Join-Path $pkgRoot "src"
+          "pkg_root=$pkgRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "src_dir=$srcDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller & pywebview
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pywebview
+
+      - name: Compile VectoraBuildForge.exe
+        shell: pwsh
+        run: |
+          $pkgRoot = "${{ steps.locate.outputs.pkg_root }}"
+          $srcDir  = "${{ steps.locate.outputs.src_dir }}"
+          $distDir = Join-Path $pkgRoot "dist"
+          $workDir = Join-Path $pkgRoot "build_pyi"
+          $icoPath = Join-Path $srcDir "assets\buildforge.ico"
+          $cfPath  = Join-Path $pkgRoot "cloudflare_worker"
+
+          Push-Location $srcDir
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name "VectoraBuildForge" `
+            --icon "$icoPath" `
+            --distpath "$distDir" `
+            --workpath "$workDir" `
+            --add-data "ui;ui" `
+            --add-data "core;core" `
+            --add-data "assets;assets" `
+            --add-data "$cfPath;cloudflare_worker" `
+            BuildForgeApp.py
+          Pop-Location
+
+      - name: Build Setup.exe with Inno Setup 6
+        shell: pwsh
+        run: |
+          $pkgRoot = "${{ steps.locate.outputs.pkg_root }}"
+          choco install innosetup -y --no-progress | Out-Null
+          $iscc = "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          }
+          if (-not $iscc) {
+            Write-Error "ISCC.exe not found!"
+            exit 1
+          }
+          Push-Location $pkgRoot
+          & $iscc ".\installer.iss"
+          Pop-Location
+
+      - name: Upload Vectora BuildForge Studio Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vectora-BuildForge-Studio-v1.0-Setup
+          path: "${{ steps.locate.outputs.pkg_root }}/dist_installer/Vectora_BuildForge_Studio_v1.0_Setup.exe"
+          retention-days: 90
